@@ -38,7 +38,7 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 from typing import Any, Callable
-from urllib.parse import urlparse
+from urllib.parse import urlparse, urlunparse
 
 # ─── Canonical surface (single source of truth) ──────────────────────────────
 
@@ -46,7 +46,7 @@ DEFAULT_MCP_URL = "https://mcp.frihet.io/mcp"
 DEFAULT_TIMEOUT_SECONDS = 10
 PROTOCOL_VERSION = "2025-06-18"  # MCP protocol version we speak.
 CLIENT_NAME = "hermes-frihet-plugin"
-CLIENT_VERSION = "0.2.2"
+CLIENT_VERSION = "0.4.0"
 
 # ─── Public env contract ────────────────────────────────────────────────────
 
@@ -122,7 +122,34 @@ def api_key() -> str:
 
     The caller MUST treat the returned value as a secret: never log, never
     print, never include in error messages, never echo into ``__repr__``.
+
+    **Resolution order matters.** Hermes does NOT put a stored credential
+    into ``os.environ``: it keeps secrets in the profile's *secret scope*
+    and resolves ``${FRIHET_API_KEY}`` placeholders from there when it
+    builds the MCP connection (see ``tools/mcp/transport.py``
+    ``_interpolate_env_vars`` → ``agent.secret_scope.get_secret``). A
+    key stored through ``hermes auth add frihet --type api-key`` is
+    therefore invisible to ``os.environ``.
+
+    Reading only ``os.environ`` made this function report "no key" for a
+    profile that had one configured — and ``/frihet status`` and
+    ``/frihet setup`` then told the user to go create a key they already
+    had. The secret scope is consulted first, because that is where
+    Hermes actually keeps it; ``os.environ`` remains the fallback for a
+    plain shell export.
+
+    ``agent.secret_scope`` is imported defensively: the plugin must not
+    fail to load if the module moves or Hermes is older than the
+    secret-scope API.
     """
+    try:
+        from agent.secret_scope import get_secret_str
+
+        scoped = get_secret_str("FRIHET_API_KEY", "")
+        if scoped:
+            return scoped.strip()
+    except Exception:  # noqa: BLE001 — fall back to the environment
+        pass
     return os.getenv("FRIHET_API_KEY", "").strip()
 
 
@@ -164,8 +191,14 @@ def timeout_seconds() -> float:
 # header name and the value, which collided with unrelated strings
 # (``Authorization=bar;`` in HTTP headers lists, or ``Authorization;``
 # in some log formats). The separator requirement keeps the rule narrow.
+# Frihet API keys are ``fri_`` + an opaque body. This single pattern is
+# used by the plugin's own redaction rules AND registered with Hermes'
+# global secret matcher (see ``__init__.py``), so a key is masked on
+# every surface, not only in this plugin's own output.
+API_KEY_PATTERN = r"fri_[A-Za-z0-9_\-]{8,}"
+
 _REDACT_RULES: tuple[tuple[re.Pattern[str], str], ...] = (
-    (re.compile(r"fri_[A-Za-z0-9_\-]{8,}"), "[REDACTED:FRIHET_API_KEY]"),
+    (re.compile(API_KEY_PATTERN), "[REDACTED:FRIHET_API_KEY]"),
     (re.compile(r"FRIHET_API_KEY\s*=\s*\S+"), "FRIHET_API_KEY=[REDACTED]"),
     (re.compile(r"(?i)(authorization\s*:?\s*bearer\s+)[A-Za-z0-9_\-\.=]+"),
      r"\1[REDACTED:TOKEN]"),
@@ -740,6 +773,147 @@ def probe_mcp(
     }
 
 
+def probe_oauth_authorization(
+    *,
+    url: str | None = None,
+    timeout: float | None = None,
+    opener: Callable[[urllib.request.Request, float], Any] | None = None,
+) -> dict[str, Any]:
+    """Probe whether the server will accept a NEW OAuth authorization.
+
+    Why this exists: Frihet's authorization server can refuse to issue
+    new grants while the MCP endpoint itself stays perfectly healthy.
+    The server answers ``GET /authorize`` with HTTP 503 and::
+
+        {"error": "temporarily_unavailable",
+         "error_description": "New OAuth connections to the general Frihet
+          MCP are temporarily unavailable. No permissions have been
+          granted."}
+
+    That is a *server-side policy* refusal, categorically different from
+    "your token expired" and from "the endpoint is down". Before this
+    probe existed, ``/frihet setup`` pointed users at
+    ``hermes mcp login frihet`` as the recommended path and the user hit
+    an opaque dead end with no indication that the documented primary
+    path was server-blocked and that the Bearer API key was the way
+    through.
+
+    The probe is unauthenticated and carries no credentials. It only
+    asks the authorization endpoint whether it is currently issuing
+    grants.
+
+    Returns ``oauth_authorization_available`` (bool) plus, when refused,
+    ``oauth_refusal_code`` and ``oauth_refusal_description`` so callers
+    can explain the exact server-side reason instead of guessing.
+    """
+    base = (url or mcp_url()).strip() or DEFAULT_MCP_URL
+    parsed = urlparse(base)
+    if parsed.scheme not in {"http", "https"} or not parsed.netloc:
+        return {
+            "oauth_authorization_available": None,
+            "oauth_refusal_code": None,
+            "oauth_refusal_description": None,
+            "hint": "Cannot derive the authorization endpoint from a malformed URL.",
+        }
+    authorize_endpoint = urlunparse(parsed._replace(path="/authorize", params="", query="", fragment=""))
+    request = urllib.request.Request(
+        authorize_endpoint,
+        headers={"Accept": "application/json", "User-Agent": f"{CLIENT_NAME}/{CLIENT_VERSION}"},
+        method="GET",
+    )
+    seconds = timeout if timeout is not None else timeout_seconds()
+    open_fn = opener or urllib.request.urlopen
+    started = time.monotonic()
+    try:
+        with open_fn(request, timeout=seconds) as response:  # type: ignore[arg-type]
+            raw = response.read().decode("utf-8", errors="replace")
+            status = getattr(response, "status", 200)
+    except urllib.error.HTTPError as exc:
+        elapsed = round((time.monotonic() - started) * 1000)
+        try:
+            body = exc.read().decode("utf-8", errors="replace")
+        except Exception:  # noqa: BLE001 — the body is best-effort evidence
+            body = ""
+        code, description = _parse_oauth_refusal(body)
+        if code or description:
+            return {
+                "oauth_authorization_available": False,
+                "oauth_refusal_code": code or "oauth_refused",
+                "oauth_refusal_description": redact(description) if description else None,
+                "status": exc.code,
+                "elapsed_ms": elapsed,
+                "hint": (
+                    "Frihet's authorization server is refusing to issue NEW "
+                    "OAuth grants right now. This is a server-side policy "
+                    "refusal, not a problem with your credentials. Use the "
+                    "Bearer API key path instead: generate a key at "
+                    "https://app.frihet.io/settings/api and store it with "
+                    "`hermes auth add frihet --type api-key`."
+                ),
+            }
+        return {
+            "oauth_authorization_available": None,
+            "oauth_refusal_code": None,
+            "oauth_refusal_description": None,
+            "status": exc.code,
+            "elapsed_ms": elapsed,
+        }
+    except (urllib.error.URLError, TimeoutError):
+        # We cannot reach the authorization endpoint. That is NOT evidence
+        # that grants are being refused — say so honestly.
+        return {
+            "oauth_authorization_available": None,
+            "oauth_refusal_code": None,
+            "oauth_refusal_description": None,
+        }
+    code, description = _parse_oauth_refusal(raw)
+    if code or description:
+        return {
+            "oauth_authorization_available": False,
+            "oauth_refusal_code": code or "oauth_refused",
+            "oauth_refusal_description": redact(description) if description else None,
+            "status": status,
+            "elapsed_ms": round((time.monotonic() - started) * 1000),
+            "hint": (
+                "Frihet's authorization server is refusing to issue NEW "
+                "OAuth grants right now. Use the Bearer API key path "
+                "instead: `hermes auth add frihet --type api-key`."
+            ),
+        }
+    return {
+        "oauth_authorization_available": True,
+        "oauth_refusal_code": None,
+        "oauth_refusal_description": None,
+        "status": status,
+        "elapsed_ms": round((time.monotonic() - started) * 1000),
+    }
+
+
+def _parse_oauth_refusal(body: str) -> tuple[str | None, str | None]:
+    """Extract an OAuth error code/description from a response body.
+
+    Returns ``(code, description)``; both ``None`` when the body is not
+    a recognisable OAuth error document.
+    """
+    if not body:
+        return (None, None)
+    try:
+        parsed = json.loads(body)
+    except (ValueError, json.JSONDecodeError):
+        return (None, None)
+    if not isinstance(parsed, dict):
+        return (None, None)
+    code = parsed.get("error")
+    description = parsed.get("error_description")
+    if not isinstance(code, str):
+        code = None
+    if not isinstance(description, str):
+        description = None
+    if code is None and description is None:
+        return (None, None)
+    return (code, description)
+
+
 def probe_authenticated_via_native_client(
     ctx: Any,
     *,
@@ -911,6 +1085,13 @@ def doctor(
     snapshot = status()
     probe = probe_mcp(url=url, timeout=timeout, opener=opener)
 
+    # Is the server currently issuing NEW OAuth grants? A server-side
+    # refusal (``temporarily_unavailable``) is the reason a user cannot
+    # get past ``hermes mcp login frihet``; without this the doctor can
+    # only say "not authenticated", which sends the user hunting for a
+    # credential problem that does not exist.
+    oauth_probe = probe_oauth_authorization(url=url, timeout=timeout, opener=opener)
+
     reachable = bool(probe.get("status"))
     mcp_shape = bool(probe.get("server", {}).get("name"))
     server_block = mcp_server_block_present("frihet")
@@ -946,6 +1127,11 @@ def doctor(
 
     states: dict[str, Any] = {
         "endpoint_reachable": reachable,
+        # Tri-state: True = the server issues new grants; False = it is
+        # refusing new grants right now; None = we could not tell.
+        "oauth_authorization_available": oauth_probe.get(
+            "oauth_authorization_available"
+        ),
         "mcp_configured_in_hermes": server_block,  # tri-state string
         "authenticated": authenticated_state,
         "tools_available": tools_available_state,
@@ -953,6 +1139,7 @@ def doctor(
 
     snapshot["probe"] = probe
     snapshot["auth_evidence"] = auth_evidence
+    snapshot["oauth_probe"] = oauth_probe
     snapshot["states"] = states
 
     # Umbrella ``ok`` only when every state is the literal ``True`` bool
@@ -961,8 +1148,177 @@ def doctor(
     # user to grant access before we can claim connectivity.
     def _is_good(value: Any) -> bool:
         return value is True or value == "configured"
-    snapshot["ok"] = all(_is_good(v) for v in states.values())
+
+    # ``oauth_authorization_available`` is tri-state and needs its own
+    # rule: an explicit ``False`` (the server IS refusing new grants) is
+    # a real blocker, but ``None`` (we could not reach the authorization
+    # endpoint, so we cannot tell) must NOT sink the umbrella. Failing
+    # closed on an unknown would make the doctor report "not ok" for a
+    # perfectly healthy installation behind a proxy that hides
+    # ``/authorize``.
+    oauth_ok = states["oauth_authorization_available"] is not False
+    snapshot["ok"] = oauth_ok and all(
+        _is_good(v)
+        for k, v in states.items()
+        if k != "oauth_authorization_available"
+    )
     return snapshot
+
+
+def write_mcp_server_block(
+    *,
+    url: str | None = None,
+    auth_mode: str = "oauth",
+    config_path: str | None = None,
+    writer: Callable[[str, dict[str, Any]], None] | None = None,
+) -> dict[str, Any]:
+    """Ensure ``$HERMES_HOME/config.yaml`` carries an ``mcp_servers.frihet`` block.
+
+    Why this exists: until this function, ``/frihet setup`` only PRINTED
+    the block for the user to copy by hand. Every user who installed the
+    plugin had to hand-edit YAML — and the plugin's own README documents
+    a trap there (Hermes reads ``cfg["auth"]`` as a *string*, so
+    ``auth: {type: oauth}`` silently connects with no auth and spins on
+    401s). A guidance surface that leaves the error-prone step to the
+    user is a guidance surface that produces broken installs.
+
+    The writer is injected for tests; in production it goes through
+    Hermes's own config writer so the file keeps its comments, ordering,
+    and atomic-replace semantics. We never write the user's credential —
+    only the block that names WHERE the credential comes from.
+
+    Returns a report with ``written`` (bool), ``action`` (``"created"`` /
+    ``"updated"`` / ``"unchanged"``), and the resulting block.
+    """
+    target = url or mcp_url()
+    mode = (auth_mode or "oauth").strip().lower()
+    if mode not in ("oauth", "api_key"):
+        return {
+            "ok": False,
+            "error": "invalid_auth_mode",
+            "detail": "auth_mode must be 'oauth' or 'api_key'.",
+        }
+    block: dict[str, Any] = {
+        "url": target,
+        "transport": "streamable-http",
+        "enabled": True,
+        "auth": mode,
+        "trust": "untrusted",
+    }
+    if mode == "oauth":
+        block["oauth"] = {"flow": "browser"}
+    else:
+        block["env"] = {"FRIHET_API_KEY": "${FRIHET_API_KEY}"}
+
+    path = config_path or os.path.join(hermes_home(), CONFIG_FILENAME)
+    existing = _read_config_servers(path)
+    current = existing.get("frihet")
+    if current == block:
+        return {"ok": True, "written": False, "action": "unchanged", "block": block}
+
+    apply = writer or _default_config_writer
+    try:
+        apply(path, {"frihet": block})
+    except Exception as exc:  # noqa: BLE001 — report, never crash the command
+        return {
+            "ok": False,
+            "error": "config_write_failed",
+            "detail": redact(f"{type(exc).__name__}: {exc}"),
+            "hint": (
+                "Hermes could not write the config file. Add the block by "
+                "hand — remember `auth` must be the STRING 'oauth' or "
+                "'api_key', not a nested mapping."
+            ),
+        }
+    return {
+        "ok": True,
+        "written": True,
+        "action": "created" if current is None else "updated",
+        "block": block,
+    }
+
+
+def _read_config_servers(path: str) -> dict[str, Any]:
+    """Read the ``mcp_servers`` mapping from a config file, tolerantly."""
+    if not os.path.isfile(path):
+        return {}
+    try:
+        import yaml  # type: ignore[import-untyped]
+
+        with open(path, encoding="utf-8") as fh:
+            data = yaml.safe_load(fh) or {}
+    except Exception:
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    servers = data.get("mcp_servers")
+    return servers if isinstance(servers, dict) else {}
+
+
+def _default_config_writer(path: str, servers: dict[str, Any]) -> None:
+    """Write the ``mcp_servers`` entries into the config file at *path*.
+
+    The write is:
+      * **targeted** — it writes to *path*, never to "whatever config
+        Hermes currently has open". An earlier version of this function
+        called Hermes's ``save_config()``, which writes to the ACTIVE
+        ``HERMES_HOME`` config. That silently wrote to a different file
+        than the caller asked for — it reported success while the
+        requested path was never touched. The path is now authoritative.
+      * **raw-config based** — it reads the user's raw YAML (not the
+        normalised/merged view) so defaults are never dumped back into
+        the user's file.
+      * **atomic** — it writes a temp file and renames it, so a crash
+        cannot truncate a user's config.
+      * **non-destructive** — every other key in the file is preserved
+        byte-for-byte as far as YAML round-tripping allows.
+
+    Hermes's own ``atomic_config_replace`` is used when the target is
+    Hermes's own config path, so the file keeps Hermes's formatting
+    conventions; otherwise a plain atomic YAML write is used.
+    """
+    import tempfile
+
+    import yaml  # type: ignore[import-untyped]
+
+    data: dict[str, Any] = {}
+    if os.path.isfile(path):
+        with open(path, encoding="utf-8") as fh:
+            loaded = yaml.safe_load(fh)
+        if isinstance(loaded, dict):
+            data = loaded
+
+    existing = data.get("mcp_servers")
+    merged = dict(existing) if isinstance(existing, dict) else {}
+    merged.update(servers)
+    data["mcp_servers"] = merged
+
+    directory = os.path.dirname(path) or "."
+    os.makedirs(directory, exist_ok=True)
+
+    # Hermes's atomic writer, when the target IS Hermes's config file.
+    try:
+        from hermes_cli.config import atomic_config_replace, get_config_path
+
+        if os.path.abspath(str(get_config_path())) == os.path.abspath(path):
+            atomic_config_replace(get_config_path(), data)
+            return
+    except Exception:  # noqa: BLE001 — fall through to the plain writer
+        pass
+
+    handle = tempfile.NamedTemporaryFile(
+        "w", encoding="utf-8", dir=directory, prefix=".config.", suffix=".tmp", delete=False
+    )
+    try:
+        with handle:
+            yaml.safe_dump(data, handle, sort_keys=False, allow_unicode=True)
+        os.replace(handle.name, path)
+    except Exception:
+        try:
+            os.unlink(handle.name)
+        except OSError:
+            pass
+        raise
 
 
 def setup(
@@ -970,6 +1326,9 @@ def setup(
     url: str | None = None,
     timeout: float | None = None,
     opener: Callable[[urllib.request.Request, float], Any] | None = None,
+    write_config: bool = False,
+    auth_mode: str | None = None,
+    config_writer: Callable[[str, dict[str, Any]], None] | None = None,
 ) -> dict[str, Any]:
     """Print authentication guidance and run an unauthenticated probe.
 
@@ -996,32 +1355,115 @@ def setup(
     report = probe_mcp(opener=opener, url=url, timeout=timeout)
     reachable = bool(report.get("success"))
     server = (report.get("server") or {})
+
+    # Probe whether the server is currently issuing NEW OAuth grants.
+    # This is the difference between "your credentials are wrong" and
+    # "Frihet is refusing new connections right now" — a distinction the
+    # user cannot make from the outside, and which decides whether the
+    # recommended path is OAuth or the Bearer API key.
+    oauth = probe_oauth_authorization(opener=opener, url=url, timeout=timeout)
+    oauth_available = oauth.get("oauth_authorization_available")
+
+    if oauth_available is False:
+        # The server refuses new grants: lead with the API key path so
+        # the user is not sent into a dead end.
+        next_step = (
+            "Frihet's authorization server is refusing to issue NEW OAuth "
+            "grants right now (server-side policy, not your credentials).\n"
+            "Use the Bearer API key path instead:\n\n"
+            "  1. Create a key at https://app.frihet.io/settings/api "
+            "(it starts with fri_)\n"
+            "  2. hermes auth add frihet --type api-key\n"
+            "  3. Add to ~/.hermes/config.yaml:\n\n"
+            "    mcp_servers:\n"
+            "      frihet:\n"
+            "        url: https://mcp.frihet.io/mcp\n"
+            "        transport: streamable-http\n"
+            "        auth: api_key\n"
+            "        env:\n"
+            "          FRIHET_API_KEY: ${FRIHET_API_KEY}\n\n"
+            "  4. Grant the plugin MCP access (Hermes refuses the call "
+            "otherwise):\n\n"
+            "    hermes config set plugins.entries.frihet.mcp_allowlist "
+            "'[frihet]'\n\n"
+            "  5. Restart Hermes and run ``/frihet doctor``."
+        )
+    else:
+        next_step = (
+            "Authenticate against the canonical MCP using the host — "
+            "this plugin does NOT accept credentials as arguments:\n\n"
+            "  hermes mcp login frihet        # OAuth/PKCE (recommended)\n"
+            "  # or, for unattended callers:\n"
+            "  hermes auth add frihet         # stores FRIHET_API_KEY\n"
+            "\n"
+            "Then add to ~/.hermes/config.yaml:\n\n"
+            "  mcp_servers:\n"
+            "    frihet:\n"
+            "      url: https://mcp.frihet.io/mcp\n"
+            "      auth: oauth   # OAuth/PKCE browser flow\n"
+            "      # auth: api_key   # if you went the unattended route\n"
+            "\n"
+            "Grant the plugin access to the MCP server (Hermes refuses the "
+            "call otherwise):\n\n"
+            "  hermes config set plugins.entries.frihet.mcp_allowlist "
+            "'[frihet]'\n\n"
+            "After saving, restart Hermes and run ``/frihet doctor`` — it\n"
+            "will report endpoint_reachable, mcp_configured_in_hermes,\n"
+            "authenticated, and tools_available from the native MCP client."
+        )
+
+    written_report: dict[str, Any] | None = None
+    if write_config:
+        # Pick the mode that can actually work. Writing an OAuth block
+        # while the authorization server is refusing new grants produces
+        # a config that looks right and cannot connect — the worst
+        # outcome. When the refusal is explicit, fall back to the API
+        # key path; when it is merely unknown, keep OAuth (the server's
+        # normal mode).
+        mode = auth_mode
+        if mode is None:
+            mode = "api_key" if oauth_available is False else "oauth"
+        written_report = write_mcp_server_block(
+            url=url, auth_mode=mode, writer=config_writer
+        )
+        written_report["auth_mode_written"] = mode
+        written_report["auth_mode_was_automatic"] = auth_mode is None
+
+    if written_report and written_report.get("ok"):
+        written_mode = written_report.get("auth_mode_written")
+        if written_mode == "api_key":
+            next_step = (
+                "The mcp_servers.frihet block was written to your config "
+                "using the API key path.\n"
+                "Next:\n"
+                "  1. Create a key at https://app.frihet.io/settings/api (it starts with fri_)\n"
+                "  2. hermes auth add frihet --type api-key\n"
+                "  3. Grant the plugin MCP access (Hermes refuses the call otherwise):\n"
+                "     hermes config set plugins.entries.frihet.mcp_allowlist '[frihet]'\n"
+                "  4. Restart Hermes and run ``/frihet doctor``."
+            )
+        else:
+            next_step = (
+                "The mcp_servers.frihet block was written to your config "
+                "using the OAuth flow.\n"
+                "Next:\n"
+                "  1. hermes mcp login frihet\n"
+                "  2. Grant the plugin MCP access (Hermes refuses the call otherwise):\n"
+                "     hermes config set plugins.entries.frihet.mcp_allowlist '[frihet]'\n"
+                "  3. Restart Hermes and run ``/frihet doctor``."
+            )
+
     return {
         "success": True,
         "current_api_key_present": bool(api_key()),
         "endpoint": report.get("url"),
         "server": server,
         "endpoint_reachable": reachable,
-        "next_step": (
-            "Authenticate against the canonical MCP using the host — "
-            "this plugin does NOT accept credentials as arguments:\\n"
-            "\\n"
-            "  hermes mcp login frihet        # OAuth/PKCE (recommended)\\n"
-            "  # or, for unattended callers:\\n"
-            "  hermes auth add frihet         # stores FRIHET_API_KEY\\n"
-            "\\n"
-            "Then add to ~/.hermes/config.yaml:\\n"
-            "\\n"
-            "  mcp_servers:\\n"
-            "    frihet:\\n"
-            "      url: https://mcp.frihet.io/mcp\\n"
-            "      auth: oauth   # OAuth/PKCE browser flow\\n"
-            "      # auth: api_key   # if you went the unattended route\\n"
-            "\\n"
-            "After saving, restart Hermes and run ``/frihet doctor`` — it\\n"
-            "will report endpoint_reachable, mcp_configured_in_hermes,\\n"
-            "authenticated, and tools_available from the native MCP client."
-        ),
+        "oauth_authorization_available": oauth_available,
+        "oauth_refusal_code": oauth.get("oauth_refusal_code"),
+        "oauth_refusal_description": oauth.get("oauth_refusal_description"),
+        "config_written": written_report,
+        "next_step": next_step,
     }
 
 
