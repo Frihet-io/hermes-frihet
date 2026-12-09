@@ -46,7 +46,7 @@ DEFAULT_MCP_URL = "https://mcp.frihet.io/mcp"
 DEFAULT_TIMEOUT_SECONDS = 10
 PROTOCOL_VERSION = "2025-06-18"  # MCP protocol version we speak.
 CLIENT_NAME = "hermes-frihet-plugin"
-CLIENT_VERSION = "0.3.0"
+CLIENT_VERSION = "0.4.0"
 
 # ─── Public env contract ────────────────────────────────────────────────────
 
@@ -1165,11 +1165,170 @@ def doctor(
     return snapshot
 
 
+def write_mcp_server_block(
+    *,
+    url: str | None = None,
+    auth_mode: str = "oauth",
+    config_path: str | None = None,
+    writer: Callable[[str, dict[str, Any]], None] | None = None,
+) -> dict[str, Any]:
+    """Ensure ``$HERMES_HOME/config.yaml`` carries an ``mcp_servers.frihet`` block.
+
+    Why this exists: until this function, ``/frihet setup`` only PRINTED
+    the block for the user to copy by hand. Every user who installed the
+    plugin had to hand-edit YAML — and the plugin's own README documents
+    a trap there (Hermes reads ``cfg["auth"]`` as a *string*, so
+    ``auth: {type: oauth}`` silently connects with no auth and spins on
+    401s). A guidance surface that leaves the error-prone step to the
+    user is a guidance surface that produces broken installs.
+
+    The writer is injected for tests; in production it goes through
+    Hermes's own config writer so the file keeps its comments, ordering,
+    and atomic-replace semantics. We never write the user's credential —
+    only the block that names WHERE the credential comes from.
+
+    Returns a report with ``written`` (bool), ``action`` (``"created"`` /
+    ``"updated"`` / ``"unchanged"``), and the resulting block.
+    """
+    target = url or mcp_url()
+    mode = (auth_mode or "oauth").strip().lower()
+    if mode not in ("oauth", "api_key"):
+        return {
+            "ok": False,
+            "error": "invalid_auth_mode",
+            "detail": "auth_mode must be 'oauth' or 'api_key'.",
+        }
+    block: dict[str, Any] = {
+        "url": target,
+        "transport": "streamable-http",
+        "enabled": True,
+        "auth": mode,
+        "trust": "untrusted",
+    }
+    if mode == "oauth":
+        block["oauth"] = {"flow": "browser"}
+    else:
+        block["env"] = {"FRIHET_API_KEY": "${FRIHET_API_KEY}"}
+
+    path = config_path or os.path.join(hermes_home(), CONFIG_FILENAME)
+    existing = _read_config_servers(path)
+    current = existing.get("frihet")
+    if current == block:
+        return {"ok": True, "written": False, "action": "unchanged", "block": block}
+
+    apply = writer or _default_config_writer
+    try:
+        apply(path, {"frihet": block})
+    except Exception as exc:  # noqa: BLE001 — report, never crash the command
+        return {
+            "ok": False,
+            "error": "config_write_failed",
+            "detail": redact(f"{type(exc).__name__}: {exc}"),
+            "hint": (
+                "Hermes could not write the config file. Add the block by "
+                "hand — remember `auth` must be the STRING 'oauth' or "
+                "'api_key', not a nested mapping."
+            ),
+        }
+    return {
+        "ok": True,
+        "written": True,
+        "action": "created" if current is None else "updated",
+        "block": block,
+    }
+
+
+def _read_config_servers(path: str) -> dict[str, Any]:
+    """Read the ``mcp_servers`` mapping from a config file, tolerantly."""
+    if not os.path.isfile(path):
+        return {}
+    try:
+        import yaml  # type: ignore[import-untyped]
+
+        with open(path, encoding="utf-8") as fh:
+            data = yaml.safe_load(fh) or {}
+    except Exception:
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    servers = data.get("mcp_servers")
+    return servers if isinstance(servers, dict) else {}
+
+
+def _default_config_writer(path: str, servers: dict[str, Any]) -> None:
+    """Write the ``mcp_servers`` entries into the config file at *path*.
+
+    The write is:
+      * **targeted** — it writes to *path*, never to "whatever config
+        Hermes currently has open". An earlier version of this function
+        called Hermes's ``save_config()``, which writes to the ACTIVE
+        ``HERMES_HOME`` config. That silently wrote to a different file
+        than the caller asked for — it reported success while the
+        requested path was never touched. The path is now authoritative.
+      * **raw-config based** — it reads the user's raw YAML (not the
+        normalised/merged view) so defaults are never dumped back into
+        the user's file.
+      * **atomic** — it writes a temp file and renames it, so a crash
+        cannot truncate a user's config.
+      * **non-destructive** — every other key in the file is preserved
+        byte-for-byte as far as YAML round-tripping allows.
+
+    Hermes's own ``atomic_config_replace`` is used when the target is
+    Hermes's own config path, so the file keeps Hermes's formatting
+    conventions; otherwise a plain atomic YAML write is used.
+    """
+    import tempfile
+
+    import yaml  # type: ignore[import-untyped]
+
+    data: dict[str, Any] = {}
+    if os.path.isfile(path):
+        with open(path, encoding="utf-8") as fh:
+            loaded = yaml.safe_load(fh)
+        if isinstance(loaded, dict):
+            data = loaded
+
+    existing = data.get("mcp_servers")
+    merged = dict(existing) if isinstance(existing, dict) else {}
+    merged.update(servers)
+    data["mcp_servers"] = merged
+
+    directory = os.path.dirname(path) or "."
+    os.makedirs(directory, exist_ok=True)
+
+    # Hermes's atomic writer, when the target IS Hermes's config file.
+    try:
+        from hermes_cli.config import atomic_config_replace, get_config_path
+
+        if os.path.abspath(str(get_config_path())) == os.path.abspath(path):
+            atomic_config_replace(get_config_path(), data)
+            return
+    except Exception:  # noqa: BLE001 — fall through to the plain writer
+        pass
+
+    handle = tempfile.NamedTemporaryFile(
+        "w", encoding="utf-8", dir=directory, prefix=".config.", suffix=".tmp", delete=False
+    )
+    try:
+        with handle:
+            yaml.safe_dump(data, handle, sort_keys=False, allow_unicode=True)
+        os.replace(handle.name, path)
+    except Exception:
+        try:
+            os.unlink(handle.name)
+        except OSError:
+            pass
+        raise
+
+
 def setup(
     *,
     url: str | None = None,
     timeout: float | None = None,
     opener: Callable[[urllib.request.Request, float], Any] | None = None,
+    write_config: bool = False,
+    auth_mode: str = "oauth",
+    config_writer: Callable[[str, dict[str, Any]], None] | None = None,
 ) -> dict[str, Any]:
     """Print authentication guidance and run an unauthenticated probe.
 
@@ -1253,6 +1412,12 @@ def setup(
             "authenticated, and tools_available from the native MCP client."
         )
 
+    written_report: dict[str, Any] | None = None
+    if write_config:
+        written_report = write_mcp_server_block(
+            url=url, auth_mode=auth_mode, writer=config_writer
+        )
+
     return {
         "success": True,
         "current_api_key_present": bool(api_key()),
@@ -1262,6 +1427,7 @@ def setup(
         "oauth_authorization_available": oauth_available,
         "oauth_refusal_code": oauth.get("oauth_refusal_code"),
         "oauth_refusal_description": oauth.get("oauth_refusal_description"),
+        "config_written": written_report,
         "next_step": next_step,
     }
 

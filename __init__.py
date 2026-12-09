@@ -107,7 +107,16 @@ def _make_command(ctx: Any):
         parts = raw_args.strip().split()
         action = parts[0].lower() if parts else "status"
         extra = parts[1:]
-        if extra:
+        # ``/frihet setup --write [--api-key]`` is the only subcommand that
+        # takes flags. Any other subcommand rejecting positional arguments
+        # stays exactly as strict as before (that guard is what keeps a
+        # pasted API key out of the transcript).
+        setup_flags = {"--write", "--api-key"}
+        if action == "setup":
+            unexpected = [a for a in extra if a.strip() not in setup_flags]
+        else:
+            unexpected = extra
+        if unexpected:
             # Refuse extra positional arguments across every subcommand.
             # This is the single guardrail for "user pasted an API key in
             # chat" — we reject it loudly without echoing anything back.
@@ -122,8 +131,8 @@ def _make_command(ctx: Any):
                 "success": False,
                 "error": "unexpected_arguments",
                 "subcommand": action,
-                "unexpected_arg_count": len(extra),
-                "usage": "/frihet <status|setup|doctor|brief>",
+                "unexpected_arg_count": len(unexpected),
+                "usage": "/frihet <status|setup|doctor|brief>  (setup accepts --write [--api-key])",
                 "hint": (
                     "This plugin never accepts credentials as slash-command "
                     "arguments — they would land in the chat transcript. "
@@ -134,7 +143,18 @@ def _make_command(ctx: Any):
         elif action == "status":
             result = _frihet.status()
         elif action == "setup":
-            result = _frihet.setup()
+            # ``setup`` may WRITE the mcp_servers block (it never writes a
+            # credential). The write is opt-in per call site: we only do it
+            # when the user explicitly asked for it with ``--write``, so a
+            # plain ``/frihet setup`` stays a pure read-only guidance
+            # surface and never mutates the user's config behind their
+            # back.
+            write_requested = any(a.strip() == "--write" for a in extra)
+            if write_requested:
+                mode = "api_key" if "--api-key" in [a.strip() for a in extra] else "oauth"
+                result = _frihet.setup(write_config=True, auth_mode=mode)
+            else:
+                result = _frihet.setup()
         elif action == "doctor":
             # Pass ctx so the doctor can authoritatively verify auth via
             # ``ctx.call_mcp``. Without ctx, doctor() reports
@@ -147,7 +167,7 @@ def _make_command(ctx: Any):
         elif action in {"help", "--help", "-h"}:
             result = {
                 "success": True,
-                "usage": "/frihet <status|setup|doctor|brief>",
+                "usage": "/frihet <status|setup|doctor|brief>  (setup accepts --write [--api-key])",
                 "subcommands": {
                     "status": "Show local plugin config (no network).",
                     "setup": (
@@ -181,7 +201,7 @@ def _make_command(ctx: Any):
             result = {
                 "success": False,
                 "error": "unknown_subcommand",
-                "usage": "/frihet <status|setup|doctor|brief>",
+                "usage": "/frihet <status|setup|doctor|brief>  (setup accepts --write [--api-key])",
                 "hint": (
                     "Allowed subcommands are status, setup, doctor, brief. "
                     "This plugin does not accept any positional argument "

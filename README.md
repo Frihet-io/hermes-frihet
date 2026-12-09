@@ -56,6 +56,28 @@ Restart Hermes or start a new chat (`/reset`) so the loader picks it up.
 
 ## Configure
 
+### Let the plugin write the block for you
+
+`/frihet setup` prints the `mcp_servers.frihet` block. To have it written
+into your config instead of copying it by hand:
+
+```
+/frihet setup --write              # OAuth (browser) flow
+/frihet setup --write --api-key    # API key via FRIHET_API_KEY
+```
+
+This writes **only** the block that says *where* the credential comes
+from — never a credential. The write is atomic and preserves every other
+key in `config.yaml`.
+
+> **Trap:** Hermes reads `auth` as a **string**, not a mapping. `auth: oauth`
+> is correct; `auth: {type: oauth}` silently connects with no auth and
+> spins on 401s. The plugin always writes the string form.
+
+### Configure by hand
+
+
+
 Add a Frihet API key (generate one at <https://app.frihet.io/settings/api>)
 and the MCP server block. The plugin's `.env.example` ships the canonical
 values:

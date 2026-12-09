@@ -34,7 +34,7 @@ jobs:
       - name: Byte-compile sources (catches syntax errors fast)
         run: |
           python -m py_compile __init__.py frihet.py
-          python -m py_compile tests/test_frihet.py tests/test_plugin_discovery.py tests/test_oauth_authorization.py tests/test_global_redaction.py tests/test_secret_resolution.py
+          python -m py_compile tests/test_frihet.py tests/test_plugin_discovery.py tests/test_oauth_authorization.py tests/test_global_redaction.py tests/test_secret_resolution.py tests/test_config_writer.py
 
       - name: Run unit tests
         env:
@@ -134,7 +134,7 @@ jobs:
         env:
           FRIHET_API_KEY: ""
           FRIHET_MCP_URL: ""
-        run: python -m pytest tests/test_frihet.py tests/test_oauth_authorization.py tests/test_global_redaction.py tests/test_secret_resolution.py -q
+        run: python -m pytest tests/test_frihet.py tests/test_oauth_authorization.py tests/test_global_redaction.py tests/test_secret_resolution.py tests/test_config_writer.py -q
 
   manifest-validate:
     name: Plugin manifest validate (schema + capability gate)
