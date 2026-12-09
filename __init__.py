@@ -151,7 +151,11 @@ def _make_command(ctx: Any):
             # back.
             write_requested = any(a.strip() == "--write" for a in extra)
             if write_requested:
-                mode = "api_key" if "--api-key" in [a.strip() for a in extra] else "oauth"
+                # ``--api-key`` is an explicit choice; without it the
+                # plugin picks the mode that can actually work (the
+                # authorization server is currently refusing new OAuth
+                # grants, so an OAuth block would not connect).
+                mode = "api_key" if "--api-key" in [a.strip() for a in extra] else None
                 result = _frihet.setup(write_config=True, auth_mode=mode)
             else:
                 result = _frihet.setup()

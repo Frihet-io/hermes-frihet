@@ -62,9 +62,14 @@ Restart Hermes or start a new chat (`/reset`) so the loader picks it up.
 into your config instead of copying it by hand:
 
 ```
-/frihet setup --write              # OAuth (browser) flow
-/frihet setup --write --api-key    # API key via FRIHET_API_KEY
+/frihet setup --write              # picks the mode that can actually work
+/frihet setup --write --api-key    # force the API key path
 ```
+
+The mode is chosen from a live probe of Frihet's authorization server.
+Today it refuses new OAuth grants, so the automatic choice writes the
+**API key** block — writing an OAuth block that cannot connect would be
+worse than not writing anything.
 
 This writes **only** the block that says *where* the credential comes
 from — never a credential. The write is atomic and preserves every other

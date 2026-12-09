@@ -1327,7 +1327,7 @@ def setup(
     timeout: float | None = None,
     opener: Callable[[urllib.request.Request, float], Any] | None = None,
     write_config: bool = False,
-    auth_mode: str = "oauth",
+    auth_mode: str | None = None,
     config_writer: Callable[[str, dict[str, Any]], None] | None = None,
 ) -> dict[str, Any]:
     """Print authentication guidance and run an unauthenticated probe.
@@ -1414,9 +1414,44 @@ def setup(
 
     written_report: dict[str, Any] | None = None
     if write_config:
+        # Pick the mode that can actually work. Writing an OAuth block
+        # while the authorization server is refusing new grants produces
+        # a config that looks right and cannot connect — the worst
+        # outcome. When the refusal is explicit, fall back to the API
+        # key path; when it is merely unknown, keep OAuth (the server's
+        # normal mode).
+        mode = auth_mode
+        if mode is None:
+            mode = "api_key" if oauth_available is False else "oauth"
         written_report = write_mcp_server_block(
-            url=url, auth_mode=auth_mode, writer=config_writer
+            url=url, auth_mode=mode, writer=config_writer
         )
+        written_report["auth_mode_written"] = mode
+        written_report["auth_mode_was_automatic"] = auth_mode is None
+
+    if written_report and written_report.get("ok"):
+        written_mode = written_report.get("auth_mode_written")
+        if written_mode == "api_key":
+            next_step = (
+                "The mcp_servers.frihet block was written to your config "
+                "using the API key path.\n"
+                "Next:\n"
+                "  1. Create a key at https://app.frihet.io/settings/api (it starts with fri_)\n"
+                "  2. hermes auth add frihet --type api-key\n"
+                "  3. Grant the plugin MCP access (Hermes refuses the call otherwise):\n"
+                "     hermes config set plugins.entries.frihet.mcp_allowlist '[frihet]'\n"
+                "  4. Restart Hermes and run ``/frihet doctor``."
+            )
+        else:
+            next_step = (
+                "The mcp_servers.frihet block was written to your config "
+                "using the OAuth flow.\n"
+                "Next:\n"
+                "  1. hermes mcp login frihet\n"
+                "  2. Grant the plugin MCP access (Hermes refuses the call otherwise):\n"
+                "     hermes config set plugins.entries.frihet.mcp_allowlist '[frihet]'\n"
+                "  3. Restart Hermes and run ``/frihet doctor``."
+            )
 
     return {
         "success": True,

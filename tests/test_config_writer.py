@@ -153,3 +153,65 @@ def test_setup_write_config_flag_writes_the_block(tmp_path, monkeypatch):
     )
     assert written["config_written"] is not None
     assert written["config_written"]["ok"] is True
+
+
+def test_setup_auto_picks_api_key_when_oauth_is_refused(tmp_path, monkeypatch):
+    """Writing an OAuth block while the server refuses new grants would
+    produce a config that looks right and cannot connect. The mode is
+    chosen from the probe, not hardcoded."""
+    path = _config(tmp_path)
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+
+    calls = []
+
+    def _writer(p, servers):
+        calls.append(servers)
+        import yaml as _yaml
+
+        _yaml.safe_dump({"mcp_servers": servers}, open(p, "w"))
+
+    monkeypatch.setattr(
+        frihet, "probe_oauth_authorization", lambda **_kw: {"oauth_authorization_available": False}
+    )
+    report = frihet.setup(write_config=True, config_writer=_writer)
+
+    assert report["config_written"]["auth_mode_written"] == "api_key"
+    assert report["config_written"]["auth_mode_was_automatic"] is True
+    assert calls[0]["frihet"]["auth"] == "api_key"
+    assert calls[0]["frihet"]["env"] == {"FRIHET_API_KEY": "${FRIHET_API_KEY}"}
+
+
+def test_setup_auto_keeps_oauth_when_refusal_is_unknown(tmp_path, monkeypatch):
+    """"Could not tell" is not "broken" — keep the server's normal mode."""
+    path = _config(tmp_path)
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+
+    calls = []
+
+    def _writer(p, servers):
+        calls.append(servers)
+
+    monkeypatch.setattr(
+        frihet, "probe_oauth_authorization", lambda **_kw: {"oauth_authorization_available": None}
+    )
+    report = frihet.setup(write_config=True, config_writer=_writer)
+
+    assert report["config_written"]["auth_mode_written"] == "oauth"
+    assert report["config_written"]["auth_mode_was_automatic"] is True
+
+
+def test_setup_explicit_api_key_overrides_the_probe(tmp_path, monkeypatch):
+    """An explicit ``--api-key`` must win over the automatic choice."""
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    calls = []
+
+    def _writer(p, servers):
+        calls.append(servers)
+
+    monkeypatch.setattr(
+        frihet, "probe_oauth_authorization", lambda **_kw: {"oauth_authorization_available": True}
+    )
+    report = frihet.setup(write_config=True, auth_mode="api_key", config_writer=_writer)
+
+    assert report["config_written"]["auth_mode_written"] == "api_key"
+    assert report["config_written"]["auth_mode_was_automatic"] is False
