@@ -122,7 +122,34 @@ def api_key() -> str:
 
     The caller MUST treat the returned value as a secret: never log, never
     print, never include in error messages, never echo into ``__repr__``.
+
+    **Resolution order matters.** Hermes does NOT put a stored credential
+    into ``os.environ``: it keeps secrets in the profile's *secret scope*
+    and resolves ``${FRIHET_API_KEY}`` placeholders from there when it
+    builds the MCP connection (see ``tools/mcp/transport.py``
+    ``_interpolate_env_vars`` → ``agent.secret_scope.get_secret``). A
+    key stored through ``hermes auth add frihet --type api-key`` is
+    therefore invisible to ``os.environ``.
+
+    Reading only ``os.environ`` made this function report "no key" for a
+    profile that had one configured — and ``/frihet status`` and
+    ``/frihet setup`` then told the user to go create a key they already
+    had. The secret scope is consulted first, because that is where
+    Hermes actually keeps it; ``os.environ`` remains the fallback for a
+    plain shell export.
+
+    ``agent.secret_scope`` is imported defensively: the plugin must not
+    fail to load if the module moves or Hermes is older than the
+    secret-scope API.
     """
+    try:
+        from agent.secret_scope import get_secret_str
+
+        scoped = get_secret_str("FRIHET_API_KEY", "")
+        if scoped:
+            return scoped.strip()
+    except Exception:  # noqa: BLE001 — fall back to the environment
+        pass
     return os.getenv("FRIHET_API_KEY", "").strip()
 
 
