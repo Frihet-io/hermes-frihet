@@ -81,6 +81,44 @@ mcp_servers:
     #   FRIHET_API_KEY: ${FRIHET_API_KEY}
 ```
 
+Finally, grant the plugin access to the MCP server. Hermes refuses a
+plugin's MCP call without this per-server grant, and the failure reads as
+"not authenticated" rather than "not permitted":
+
+```bash
+hermes config set plugins.entries.frihet.mcp_allowlist '[frihet]'
+```
+
+### When Frihet refuses new OAuth connections
+
+Frihet's authorization server can refuse to issue **new** OAuth grants
+while the MCP endpoint itself stays healthy. It answers with HTTP 503 and
+`{"error": "temporarily_unavailable"}`. This is a server-side policy
+decision, not a problem with your credentials — retrying the browser
+login will not help.
+
+`/frihet setup` and `/frihet doctor` both probe the authorization
+endpoint and report it as its own state, so you get told which path is
+actually open instead of being sent into a dead end:
+
+```json
+{
+  "oauth_authorization_available": false,
+  "oauth_refusal_code": "temporarily_unavailable",
+  "oauth_refusal_description": "New OAuth connections to the general Frihet MCP are temporarily unavailable."
+}
+```
+
+When that is the case, use the Bearer API key path:
+
+```bash
+hermes auth add frihet --type api-key
+```
+
+and point the server block at it (`auth: api_key` plus
+`env.FRIHET_API_KEY: ${FRIHET_API_KEY}`). The key is generated at
+<https://app.frihet.io/settings/api> and starts with `fri_`.
+
 > ⚠ **Trap to avoid.** Hermes v0.21.5 reads `cfg["auth"]` as a *string*
 > (`"oauth"` or `"api_key"`), not as a nested mapping. Writing
 > `auth: {type: oauth, flow: browser}` — which is what `hermes config
