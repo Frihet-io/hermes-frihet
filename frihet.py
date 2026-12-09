@@ -164,8 +164,14 @@ def timeout_seconds() -> float:
 # header name and the value, which collided with unrelated strings
 # (``Authorization=bar;`` in HTTP headers lists, or ``Authorization;``
 # in some log formats). The separator requirement keeps the rule narrow.
+# Frihet API keys are ``fri_`` + an opaque body. This single pattern is
+# used by the plugin's own redaction rules AND registered with Hermes'
+# global secret matcher (see ``__init__.py``), so a key is masked on
+# every surface, not only in this plugin's own output.
+API_KEY_PATTERN = r"fri_[A-Za-z0-9_\-]{8,}"
+
 _REDACT_RULES: tuple[tuple[re.Pattern[str], str], ...] = (
-    (re.compile(r"fri_[A-Za-z0-9_\-]{8,}"), "[REDACTED:FRIHET_API_KEY]"),
+    (re.compile(API_KEY_PATTERN), "[REDACTED:FRIHET_API_KEY]"),
     (re.compile(r"FRIHET_API_KEY\s*=\s*\S+"), "FRIHET_API_KEY=[REDACTED]"),
     (re.compile(r"(?i)(authorization\s*:?\s*bearer\s+)[A-Za-z0-9_\-\.=]+"),
      r"\1[REDACTED:TOKEN]"),

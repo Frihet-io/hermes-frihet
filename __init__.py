@@ -44,6 +44,8 @@ except ImportError:  # pragma: no cover - direct-file loading path
 _FRIHET_TOOL_PREFIX = "mcp__frihet__"
 
 
+
+
 def _pre_tool_call(tool_name: str = "", **_: Any) -> dict[str, Any] | None:
     """Plugin ``pre_tool_call`` hook dispatcher.
 
@@ -199,6 +201,24 @@ def register(ctx: Any) -> None:
         skill_md = child / "SKILL.md"
         if child.is_dir() and skill_md.exists():
             ctx.register_skill(child.name, skill_md)
+
+    # ── Global redaction of Frihet API keys ────────────────────────────────
+    # Frihet API keys are ``fri_`` + an opaque body. Without this, a key
+    # that reaches ANY tool output, log line or transcript outside this
+    # plugin's own ``redact()`` helpers is unmasked: Hermes' built-in
+    # patterns cover ``sk-``/``ghp_``/``xox*``-style prefixes but not
+    # ``fri_``. The plugin's own redaction is local to its slash-command
+    # output; registering the pattern with Hermes' global matcher closes
+    # the gap for every other surface.
+    #
+    # Registration is additive and can only over-redact, never weaken a
+    # built-in. A failure here must never break plugin load, so the
+    # return value is ignored deliberately (the API logs and skips
+    # invalid patterns itself).
+    try:
+        ctx.register_redaction_patterns([_frihet.API_KEY_PATTERN])
+    except Exception:  # noqa: BLE001 — redaction is best-effort, never fatal
+        pass
 
     # ── Hook: pre_tool_call ────────────────────────────────────────────────
     # We declare `pre_tool_call` in plugin.yaml; here we hand Hermes the
